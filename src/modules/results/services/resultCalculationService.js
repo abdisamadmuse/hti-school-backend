@@ -1,3 +1,4 @@
+const {assertWritable,lockWritable} = require("./classPublication");
 const { calculateMark } = require("../../examMarks/services/assessment");
 const { Op } = require("sequelize");
 const { sequelize, initializeModels } = require("../../../config/mysql");
@@ -47,6 +48,7 @@ const loadCalculationContext = async ({ examId, classId }, user) => {
     error.status = 409;
     throw error;
   }
+  assertWritable(exam,classId);
   if (!examSubjects.length) {
     const error = new Error("No subjects are configured for this exam and class");
     error.status = 409;
@@ -208,6 +210,7 @@ const calculateStudents = (context) => {
 
 const persistResults = async (context, calculation) => {
   await sequelize.transaction(async (transaction) => {
+    await lockWritable(context.models,context.exam.id,context.selectedClass.id,transaction);
     for (const update of calculation.markUpdates) {
       await context.models.StudentMark.update(
         {

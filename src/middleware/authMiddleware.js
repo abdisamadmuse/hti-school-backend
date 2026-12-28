@@ -22,6 +22,8 @@ const protect = async (req, res, next) => {
       });
     }
 
+    if (user.role === "HeadDepartment")
+      user.departmentIds = require("../modules/attendance/attendanceDomain").departmentIds(user);
     req.user = user;
     next();
   } catch (error) {

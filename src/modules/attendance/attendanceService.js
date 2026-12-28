@@ -1,6 +1,6 @@
 const { Op } = require("sequelize");
 const { initializeModels, sequelize } = require("../../config/mysql");
-const { STATUSES, SESSIONS, ADMINS, fail, id, dateOnly, day, contextKey, summarize, differences, attendanceClassAllowed } = require("./attendanceDomain");
+const { STATUSES, SESSIONS, ADMINS, fail, id, dateOnly, day, attendanceDate, contextKey, summarize, differences, attendanceClassAllowed } = require("./attendanceDomain");
 const models = () => initializeModels();
 const plain = row => row?.get ? row.get({ plain: true }) : row;
 const isAdmin = user => ADMINS.includes(user.role);
@@ -54,8 +54,7 @@ async function resolveScope(user, kind, input) {
 }
 function entryContext(kind, input) {
   requireKind(kind);
-  const date = dateOnly(input.date);
-  if (date > new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Nairobi", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date())) fail("Future attendance cannot be recorded");
+  const date = attendanceDate(input.date);
   const session = input.session || "BeforeBreak";
   if (!SESSIONS.includes(session)) fail("Invalid attendance session");
   const lessonId = String(input.lessonId || "legacy").trim();
@@ -83,6 +82,8 @@ async function roster(user, kind, input) {
   const scope = await resolveScope(user, kind, input);
   const { date, session, lessonId } = entryContext(kind, input);
   const M = models();
+  const term = scope.termId ? await M.Term.findByPk(scope.termId) : null;
+  if (term && (date < day(term.startDate) || date > day(term.endDate))) fail("Date is outside the assigned term");
   const section = await sectionSelection(user, kind, { ...input, classId: scope.classId }, [scope]);
   const students = await M.Student.findAll({ where: { classId: scope.classId, academicYearId: scope.academicYearId, isActive: true, ...(section ? { classSectionId: section.id } : {}) }, order: [["fullName", "ASC"]] });
   const table = kind === "daily" ? M.DailyAttendance : M.Attendance;
@@ -90,6 +91,7 @@ async function roster(user, kind, input) {
   return students.map(student => ({ ...plain(student), attendance: records.find(r => r.studentId === student.id) || null }));
 }
 async function mark(user, kind, input, outerTransaction = null) {
+  if (input.offline !== undefined && typeof input.offline !== "boolean") fail("offline must be a boolean");
   const scope = await resolveScope(user, kind, input);
   const { date, session, lessonId } = entryContext(kind, input);
   const records = input.records;
@@ -102,6 +104,10 @@ async function mark(user, kind, input, outerTransaction = null) {
     if (record.status === "Free") {
       if (kind !== "daily" || ![...ADMINS, "AttendanceTaker"].includes(user.role)) fail("Free is available for daily attendance takers and administrators only", 403);
       if (!record.remarks?.trim()) fail("A reason is required in remarks for Free attendance");
+    }
+    if (record.status === "InternshipVisit") {
+      if (kind !== "daily" || ![...ADMINS, "AttendanceTaker"].includes(user.role)) fail("Internship Visit is for daily attendance only", 403);
+      if (!record.remarks?.trim()) fail("An internship reason is required in remarks");
     }
   }
   const M = models();
@@ -120,6 +126,12 @@ async function mark(user, kind, input, outerTransaction = null) {
       const values = { revision: existing ? existing.revision + 1 : 0, contextKey: key, studentId: id(record.studentId), academicYearId: scope.academicYearId, termId: scope.termId || null, classId: scope.classId, departmentId: scope.departmentId, attendanceDate: new Date(`${date}T00:00:00Z`), attendanceSession: session, status: record.status, remarks: record.remarks || "", takenBy: user.id,
         ...(kind === "lesson" ? { subjectId: scope.subjectId, teacherAssignmentId: existing?.teacherAssignmentId || scope.id, lessonId } : {}) };
       if (existing && existing.status === values.status && (existing.remarks || "") === values.remarks) { saved.push(existing); continue; }
+      if (existing && input.offline) {
+        throw Object.assign(new Error("Offline attendance conflicts with an existing submission. Reload and review before correcting."), {
+          status: 409, code: "ATTENDANCE_CONFLICT", reviewRequired: true,
+          conflict: { studentId: values.studentId, date, session, ...(kind === "lesson" ? { lessonId } : {}), existing: plain(existing), submitted: { status: values.status, remarks: values.remarks } },
+        });
+      }
       if (existing && (typeof input.correctionReason !== "string" || !input.correctionReason.trim())) fail("A correction reason is required for changes to recorded attendance", 409);
       if (existing && input.versions?.[record.studentId] !== existing.revision) fail("Attendance changed since it was loaded. Reload before correcting.", 409);
       const before = existing ? plain(existing) : null;
@@ -152,7 +164,7 @@ async function report(user, kind, query) {
       if (!allowed.some(a => a.classId === c.classId)) allowed.push({ classId: c.classId, academicYearId: id(query.academicYearId), departmentId: c.departmentId });
     }
   }
-  if (!scopeWhere.length) return { data: [], details: [], review: [], followUp: [], totals: { students: 0, Present: 0, Absent: 0, Late: 0, Permission: 0, Free: 0, notTaken: null }, formula: "Present / (Present + Absent + Late + Permission) × 100; Free and Not taken excluded" };
+  if (!scopeWhere.length) return { data: [], details: [], review: [], followUp: [], totals: { students: 0, Present: 0, Absent: 0, Late: 0, Permission: 0, Free: 0, InternshipVisit: 0, notTaken: null }, formula: "Present / (Present + Absent + Late + Permission) × 100; Free, Internship Visit and Not taken excluded" };
   const where = { [Op.or]: scopeWhere, attendanceDate: { [Op.gte]: start, [Op.lt]: end }, ...selectionWhere };
   if (section) where.studentId = { [Op.in]: section.studentIds.filter(studentId => !query.studentId || studentId === id(query.studentId)) };
   else if (query.studentId) where.studentId = id(query.studentId);
@@ -196,9 +208,9 @@ async function report(user, kind, query) {
     const group = follow.get(key) || { studentId: r.studentId, subjectId: r.subjectId, missedLessonsWhileDailyPresent: 0 };
     group.missedLessonsWhileDailyPresent++; follow.set(key, group);
   }
-  const totals = { students: new Set(data.map(r => r.studentId)).size, Present: 0, Absent: 0, Late: 0, Permission: 0, Free: 0, notTaken: data.length && data.every(r => r.notTaken !== null) ? data.reduce((n, r) => n + r.notTaken, 0) : null };
+  const totals = { students: new Set(data.map(r => r.studentId)).size, Present: 0, Absent: 0, Late: 0, Permission: 0, Free: 0, InternshipVisit: 0, notTaken: data.length && data.every(r => r.notTaken !== null) ? data.reduce((n, r) => n + r.notTaken, 0) : null };
   for (const row of data) for (const status of STATUSES) totals[status] += row[status];
-  return { totals, context: { classId: query.classId ? id(query.classId) : null, classSectionId: section?.id || null, sectionName: section?.name || null, attendanceDate: query.attendanceDate || null, attendanceSession: query.attendanceSession || null }, data, details: records, review, followUp: [...follow.values()].filter(r => r.missedLessonsWhileDailyPresent >= 2).map(r => ({ ...r, fullName: students.find(s => s.id === r.studentId)?.fullName || null, subjectName: subjectNames.find(s => s.id === r.subjectId)?.name || null, message: "Repeated missed subject lessons during sessions recorded Present in daily attendance; review required." })), formula: "Present / (Present + Absent + Late + Permission) × 100; Free and Not taken excluded" };
+  return { totals, context: { classId: query.classId ? id(query.classId) : null, classSectionId: section?.id || null, sectionName: section?.name || null, attendanceDate: query.attendanceDate || null, attendanceSession: query.attendanceSession || null }, data, details: records, review, followUp: [...follow.values()].filter(r => r.missedLessonsWhileDailyPresent >= 2).map(r => ({ ...r, fullName: students.find(s => s.id === r.studentId)?.fullName || null, subjectName: subjectNames.find(s => s.id === r.subjectId)?.name || null, message: "Repeated missed subject lessons during sessions recorded Present in daily attendance; review required." })), formula: "Present / (Present + Absent + Late + Permission) × 100; Free, Internship Visit and Not taken excluded" };
 }
 async function absenceReport(user, query) {
   const selectedDate = dateOnly(query.date || query.attendanceDate);
@@ -246,4 +258,4 @@ async function absenceReport(user, query) {
     })),
   };
 }
-module.exports = { absenceReport, scopes, resolveScope, roster, mark, report, requireAdmin, models, plain, sections, sectionSelection };
+module.exports = { scopes, resolveScope, roster, mark, report, absenceReport, requireAdmin, models, plain, sections, sectionSelection };

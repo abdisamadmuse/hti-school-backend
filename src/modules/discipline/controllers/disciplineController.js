@@ -81,6 +81,7 @@ exports.list = async (req, res) => {
     const models = initializeModels();
     const where = {};
     for (const field of ["studentId", "academicYearId", "classId", "departmentId"]) if (req.query[field]) where[field] = id(req.query[field], field);
+    if (req.params.studentId) where.studentId = id(req.params.studentId, "studentId");
     if (req.query.severity) {
       if (!SEVERITIES.includes(req.query.severity)) throw Object.assign(new Error(`severity must be one of: ${SEVERITIES.join(", ")}`), { status: 400 });
       where.severity = req.query.severity;

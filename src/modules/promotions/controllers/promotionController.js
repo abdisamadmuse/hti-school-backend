@@ -20,6 +20,7 @@ exports.previewPromotions = async (req, res) => {
     const context = await loadPromotionContext(req.body, req.user);
     const rows = buildPreview(context);
     res.status(200).json({
+      annualResultId: context.annualResultId,
       exam: context.exam,
       rule: context.rule,
       summary: {
@@ -58,11 +59,13 @@ exports.getPromotionHistory = async (req, res) => {
     const promotions = await models.StudentPromotion.findAll({ where, order: [["processedAt", "DESC"]] });
     const studentIds = [...new Set(promotions.map((item) => item.studentId))];
     const promotionIds = promotions.map((item) => item.id);
-    const [students, corrections] = await Promise.all([
+    const [annualLinks, students, corrections] = await Promise.all([
+      models.AnnualPromotion.findAll({ where: { promotionId: promotionIds } }),
       models.Student.findAll({ where: { id: { [Op.in]: studentIds } }, attributes: ["id", "admissionNo", "fullName", "status"] }),
       models.PromotionCorrection.findAll({ where: { promotionId: { [Op.in]: promotionIds } }, order: [["correctedAt", "ASC"]] }),
     ]);
     const studentMap = new Map(students.map((item) => [item.id, plain(item)]));
+    const annualIds = new Map(annualLinks.map(link => [link.promotionId, link.annualResultId]));
     const correctionsMap = new Map();
     corrections.forEach((item) => {
       if (!correctionsMap.has(item.promotionId)) correctionsMap.set(item.promotionId, []);
@@ -73,6 +76,7 @@ exports.getPromotionHistory = async (req, res) => {
       data: promotions.map((item) => ({
         ...plain(item),
         student: studentMap.get(item.studentId) || null,
+        annualResultId: annualIds.get(item.id) ?? null,
         corrections: correctionsMap.get(item.id) || [],
       })),
     });

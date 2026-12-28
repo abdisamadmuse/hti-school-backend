@@ -116,6 +116,12 @@ exports.getStudents = async (req, res) => {
     for (const field of ["academicYearId", "programId", "departmentId", "classId", "classSectionId"]) {
       if (req.query[field] !== undefined && req.query[field] !== "") where[field] = positiveInteger(req.query[field]);
     }
+    if (req.user?.role === "HeadDepartment") {
+      const ids = require("../../../middleware/portalAccessMiddleware").allowedDepartmentIds(req.user);
+      if (where.departmentId && !ids.includes(where.departmentId))
+        return res.status(403).json({ message: "Department is outside your assignments" });
+      where.departmentId ??= { [Op.in]: ids };
+    }
     for (const field of ["gender", "status"]) if (req.query[field]) where[field] = req.query[field];
     if (req.query.isActive !== undefined) {
       if (!['true', 'false'].includes(String(req.query.isActive).toLowerCase())) {

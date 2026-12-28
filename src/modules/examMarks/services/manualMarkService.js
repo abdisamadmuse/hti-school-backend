@@ -1,3 +1,4 @@
+const {assertWritable,lockWritable} = require("../../results/services/classPublication");
 const {
   sequelize,
   initializeModels,
@@ -152,6 +153,7 @@ const saveEntries = async (context, validated, userId) => {
     error.status = 409;
     throw error;
   }
+  assertWritable(context.exam,context.examSubject.classId);
   if (validated.errors.length) {
     const error = new Error("One or more marks are invalid");
     error.status = 422;
@@ -163,6 +165,7 @@ const saveEntries = async (context, validated, userId) => {
     (row) => row.action !== "Unchanged"
   );
   await sequelize.transaction(async (transaction) => {
+    await lockWritable(context.models,context.exam.id,context.examSubject.classId,transaction);
     for (const row of changedRows) {
       const markValues = {
         examId: context.exam.id,

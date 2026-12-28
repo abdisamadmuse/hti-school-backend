@@ -1,3 +1,4 @@
+const {isPublished} = require('../services/classPublication');
 const { Op } = require("sequelize");
 const { sequelize, initializeModels } = require("../../../config/mysql");
 const { assertDepartmentAccess } = require("../../examMarks/services/manualMarkService");
@@ -66,23 +67,25 @@ exports.getStudentResults = async (req, res) => {
     const models = initializeModels();
     const student = await models.Student.findByPk(req.params.studentId);
     if (!student) return res.status(404).json({ message: "Student not found" });
-    // Authenticated department heads are scoped by middleware on protected
-    // result routes. This read-only endpoint is also used by the public student
-    // profile, where no user is attached to the request.
-    if (req.user) assertDepartmentAccess(req.user, student.departmentId);
+    assertDepartmentAccess(req.user, student.departmentId);
     const summaryWhere = { studentId: student.id };
     if (req.query.examId) summaryWhere.examId = req.query.examId;
     const summaries = await models.ResultSummary.findAll({
       where: summaryWhere,
       order: [["createdAt", "DESC"]],
     });
-    const examIds = summaries.map((item) => item.examId);
-    const [exams, marks, subjects] = await Promise.all([
-      models.Exam.findAll({ where: { id: { [Op.in]: examIds } } }),
+    const exams = await models.Exam.findAll({ where: {
+      id: summaries.map(item => item.examId),
+    } });
+    const visible = summaries.filter(s => {
+      const exam = exams.find(e => e.id === s.examId);
+      return exam && (["SuperAdmin","ExamManager"].includes(req.user.role) || isPublished(exam,s.classId));
+    });
+    const [marks, subjects] = await Promise.all([
       models.StudentMark.findAll({
         where: {
           studentId: student.id,
-          ...(req.query.examId && { examId: req.query.examId }),
+          examId: visible.map(item => item.examId),
         },
         order: [["subjectId", "ASC"]],
       }),
@@ -100,8 +103,8 @@ exports.getStudentResults = async (req, res) => {
     });
     res.status(200).json({
       student: plain(student),
-      count: summaries.length,
-      data: summaries.map((item) => ({
+      count: visible.length,
+      data: visible.map((item) => ({
         ...plain(item),
         exam: examMap.get(item.examId) || null,
         marks: marksByExam.get(item.examId) || [],

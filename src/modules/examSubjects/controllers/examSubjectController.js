@@ -90,7 +90,9 @@ const buildConfiguration = async (data, current = null) => {
   const { configuration } = require("../../examMarks/services/assessment");
   const assessment = configuration({
     hasTheory: current?.hasTheory ?? subject.hasTheory,
-    hasPractical: current?.hasPractical ?? subject.hasPractical,
+    hasPractical: subject.subjectType === "Core"
+      ? data.hasPractical ?? current?.hasPractical ?? subject.hasPractical
+      : current?.hasPractical ?? false,
     hasMonthlyAssessment: data.hasMonthlyAssessment ?? subject.hasMonthlyAssessment ?? false,
     theoryMaxMarks: data.theoryMaxMarks ?? subject.theoryMaxMarks,
     practicalMaxMarks: data.practicalMaxMarks ?? subject.practicalMaxMarks,
@@ -184,6 +186,12 @@ exports.updateExamSubject = async (req, res) => {
       classId: current.classId,
       subjectId: current.subjectId,
     }, current);
+    if (configuration.hasPractical !== Boolean(current.hasPractical)) {
+      const StudentMark = require("../../studentMarks/models/StudentMark");
+      if (await StudentMark.findOne({ examSubjectId: req.params.id })) {
+        return res.status(409).json({ message: "Cannot change practical mode after marks have been entered" });
+      }
+    }
     const examSubject = await populateExamSubject(
       ExamSubject.findByIdAndUpdate(req.params.id, configuration)
     );

@@ -1,3 +1,4 @@
+const {assertWritable,lockWritable} = require("../../results/services/classPublication");
 const { calculateMark } = require("./assessment");
 const ExcelJS = require("exceljs");
 const { Op } = require("sequelize");
@@ -156,6 +157,7 @@ const loadClassImportContext = async (metadata) => {
     error.status = 409;
     throw error;
   }
+  assertWritable(exam,classId);
   if (!configurations.length) {
     const error = new Error("No active subjects are configured for this exam and class");
     error.status = 404;
@@ -414,6 +416,7 @@ const importClassMarksWorkbook = async (inspection, fileName, userId, outerTrans
   const changedRows = inspection.rows.filter((item) => item.action !== "Unchanged");
   const { models, exam, selectedClass } = inspection.context;
   const persist = async (transaction) => {
+    await lockWritable(models,exam.id,selectedClass.id,transaction);
     for (const row of changedRows) {
       const values = {
         examId: exam.id,

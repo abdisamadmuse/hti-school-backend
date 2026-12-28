@@ -10,6 +10,10 @@ const addOptionalColumns = async () => {
     )
   );
 
+  if (tableNames.has("exams") && !(await queryInterface.describeTable("exams")).publishedClassIds) {
+    await queryInterface.addColumn("exams", "publishedClassIds", { type: DataTypes.JSON, allowNull: true });
+  }
+
   if (tableNames.has("departments")) {
     const departmentColumns = await queryInterface.describeTable("departments");
     if (!departmentColumns.defaultPassMark) {
@@ -86,7 +90,7 @@ const addOptionalColumns = async () => {
 
   if (tableNames.has("attendances")) {
     await queryInterface.changeColumn("attendances", "status", {
-      type: DataTypes.ENUM("Present", "Absent", "Late", "Permission", "Free"),
+      type: DataTypes.ENUM("Present", "Absent", "Late", "Permission", "Free", "InternshipVisit"),
       allowNull: false,
     });
   }

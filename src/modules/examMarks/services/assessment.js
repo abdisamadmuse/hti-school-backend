@@ -34,7 +34,10 @@ function configuration(input) {
 }
 function subjectDefaults(input) {
   if (!["General", "Core"].includes(input.subjectType)) fail("subjectType must be General or Core");
-  const result = configuration({ ...input, hasTheory: true, hasPractical: input.subjectType === "Core" });
+  // Older clients supplied a practical maximum without a separate flag.
+  const hasPractical = input.subjectType === "Core" &&
+    (input.hasPractical === undefined ? number(input.practicalMaxMarks) > 0 : boolean(input.hasPractical));
+  const result = configuration({ ...input, hasTheory: true, hasPractical });
   delete result.totalMaxMarks;
   return result;
 }

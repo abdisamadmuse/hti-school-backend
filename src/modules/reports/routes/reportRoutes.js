@@ -10,9 +10,10 @@ const { protect, authorize } = require("../../../middleware/authMiddleware");
 const router = express.Router();
 router.use(protect);
 router.use(authorize("SuperAdmin", "Director", "DeputyDirector", "StudentAffairs", "ExamManager", "HeadDepartment"));
-router.get("/class/:classId/excel", downloadClassResultExcel);
-router.get("/student/:studentId/pdf", downloadStudentReportCard);
-router.get("/subject/:subjectId/analysis", getSubjectAnalysis);
-router.get("/department/:departmentId/analysis", getDepartmentAnalysis);
+const publishedOnly = require("../../results/routes/publishedOnly");
+router.get("/class/:classId/excel", publishedOnly, downloadClassResultExcel);
+router.get("/student/:studentId/pdf", publishedOnly, downloadStudentReportCard);
+router.get("/subject/:subjectId/analysis", publishedOnly, getSubjectAnalysis);
+router.get("/department/:departmentId/analysis", publishedOnly, getDepartmentAnalysis);
 
 module.exports = router;

@@ -5,7 +5,13 @@ const { assertDepartmentAccess } = require("../../examMarks/services/manualMarkS
 const plain = (record) => (record ? record.get({ plain: true }) : null);
 const decisions = ["Promoted", "Repeated", "Graduated", "Held"];
 
-const loadPromotionContext = async ({ examId, ruleId }, user) => {
+const annualService = require("../../results/services/annualService");
+const { fail } = require("../../results/services/annualCalculation");
+
+const loadPromotionContext = async ({ examId, ruleId, annualResultId }, user) => {
+  if (annualResultId != null && examId != null) fail("Choose one result source",400);
+  const annual = annualResultId == null ? null : await annualService.published(annualResultId);
+  if (annual) examId = annual.term2ExamId;
   if (!examId || !ruleId) {
     const error = new Error("examId and ruleId are required");
     error.status = 400;
@@ -37,7 +43,11 @@ const loadPromotionContext = async ({ examId, ruleId }, user) => {
     throw error;
   }
   assertDepartmentAccess(user, rule.departmentId);
-  const summaries = await models.ResultSummary.findAll({
+  if (annual && annual.classId !== rule.fromClassId) fail("Annual class differs from promotion rule",409);
+  const activeKey = rule.sourceAcademicYearId + ":" + rule.fromClassId;
+  if (!annual && await models.AnnualResult.findOne({ where: { activeKey } }))
+    fail("Use the published annualResultId for this class",409);
+  const summaries = annual ? annual.snapshot : await models.ResultSummary.findAll({
     where: { examId, classId: rule.fromClassId },
     order: [["classPosition", "ASC"]],
   });
@@ -64,7 +74,8 @@ const loadPromotionContext = async ({ examId, ruleId }, user) => {
     models,
     exam: plain(exam),
     rule: plain(rule),
-    summaries: summaries.map(plain),
+    annualResultId: annual?.id,
+    summaries: annual ? summaries : summaries.map(plain),
     studentMap,
     promotionMap,
   };
@@ -81,8 +92,9 @@ const recommendedDecision = (summary, rule) => {
 
 const buildPreview = (context) =>
   context.summaries.map((summary) => {
-    const recommendation = recommendedDecision(summary, context.rule);
-    const reasons = [];
+    const annualFail = context.annualResultId && summary.overallStatus !== "Pass";
+    const recommendation = annualFail ? "Repeated" : recommendedDecision(summary, context.rule);
+    const reasons = annualFail ? ["Annual pass requirements not met"] : [];
     if (summary.overallStatus === "Incomplete") reasons.push("Result is incomplete");
     if (summary.averagePercentage !== null && Number(summary.averagePercentage) < Number(context.rule.minimumAverage)) {
       reasons.push(`Average is below ${Number(context.rule.minimumAverage)}%`);
@@ -93,7 +105,7 @@ const buildPreview = (context) =>
     if (!reasons.length) reasons.push(context.rule.isFinalClass ? "Graduation requirements met" : "Promotion requirements met");
     return {
       student: context.studentMap.get(summary.studentId) || null,
-      resultSummaryId: summary.id,
+      resultSummaryId: summary.term2SummaryId ?? summary.id,
       averagePercentage: summary.averagePercentage,
       failedSubjects: summary.subjectsFailed,
       overallStatus: summary.overallStatus,
@@ -127,6 +139,8 @@ const processPromotions = async (context, overrides, userId) => {
     const override = overrideMap.get(Number(item.student.id));
     const decision = override?.decision || item.recommendation;
     const reason = String(override?.reason || item.recommendationReason).trim();
+    if (context.annualResultId && ["Promoted","Graduated"].includes(decision) && decision !== item.recommendation)
+      errors.push({ studentId: item.student.id, message: "Annual progression requirements not met" });
     if (item.alreadyProcessed) errors.push({ studentId: item.student.id, message: "Student has already been processed for the destination academic year" });
     if (!decisions.includes(decision)) errors.push({ studentId: item.student.id, message: `Invalid decision ${decision}` });
     if (decision !== item.recommendation && !String(override?.reason || "").trim()) {
@@ -153,8 +167,9 @@ const processPromotions = async (context, overrides, userId) => {
   }
 
   await sequelize.transaction(async (transaction) => {
+    if (context.annualResultId) await annualService.published(context.annualResultId, transaction);
     for (const row of rows) {
-      await context.models.StudentPromotion.create(
+      const promotion = await context.models.StudentPromotion.create(
         {
           studentId: row.student.id,
           examId: context.exam.id,
@@ -172,6 +187,9 @@ const processPromotions = async (context, overrides, userId) => {
         },
         { transaction }
       );
+      if (context.annualResultId) await context.models.AnnualPromotion.create({
+        annualResultId: context.annualResultId, promotionId: promotion.id,
+      }, { transaction });
       if (row.decision === "Promoted" || row.decision === "Repeated") {
         await context.models.Student.update(
           {
@@ -227,6 +245,13 @@ const correctPromotion = async (promotionId, input, user) => {
     throw error;
   }
   assertDepartmentAccess(user, rule.departmentId);
+  const link = await models.AnnualPromotion.findOne({ where: { promotionId: promotion.id } });
+  if (link && ["Promoted","Graduated"].includes(decision)) {
+    const annual = await annualService.published(link.annualResultId);
+    const row = annual.snapshot.find(item => item.studentId === promotion.studentId);
+    if (row?.overallStatus !== "Pass" || recommendedDecision(row,rule) !== decision)
+      fail("Annual progression requirements not met");
+  }
   if (decision === "Promoted" && rule.isFinalClass) {
     const error = new Error("A final-class student cannot be marked Promoted");
     error.status = 400;

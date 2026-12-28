@@ -43,12 +43,27 @@ const values = { theoryMark: 30, practicalMark: 15, monthlyAssessmentMark: 15 };
 test('subject type rules, optional monthly defaults and explicit allocation', () => {
   const general = assessment.subjectDefaults({ subjectType: 'General', theoryMaxMarks: 80, practicalMaxMarks: 0, passMark: 40 });
   assert.equal(general.hasTheory, true); assert.equal(general.hasPractical, false); assert.equal(general.hasMonthlyAssessment, false);
-  assert.throws(() => assessment.subjectDefaults({ subjectType: 'Core', theoryMaxMarks: 80, practicalMaxMarks: 0, passMark: 40 }), /positive/);
+  assert.throws(() => assessment.subjectDefaults({ subjectType: 'Core', hasPractical: true, theoryMaxMarks: 80, practicalMaxMarks: 0, passMark: 40 }), /positive/);
   assert.throws(() => assessment.subjectDefaults({ subjectType: 'General', passMark: 0 }), /configure subject defaults/);
   assert.equal(assessment.subjectDefaults({ ...config, subjectType: 'Core' }).hasPractical, true);
   for (const bad of [-1, NaN, Infinity, 'bad', true]) assert.throws(() => assessment.configuration({ ...config, monthlyAssessmentMaxMarks: bad }));
   for (const bad of [-1, 121, NaN, Infinity, null]) assert.throws(() => assessment.configuration({ ...config, passMark: bad }));
   assert.throws(() => assessment.configuration({ ...config, hasMonthlyAssessment: 'yes' }));
+});
+
+test('combined Core marks support optional monthly scores and legacy practical allocations', () => {
+  const core = { subjectType: 'Core', theoryMaxMarks: 70, passMark: 50 };
+  assert.equal(assessment.subjectDefaults(core).hasPractical, false);
+  assert.equal(assessment.subjectDefaults({ ...core, practicalMaxMarks: 30 }).hasPractical, true);
+  const defaults = assessment.subjectDefaults({ ...core, practicalMaxMarks: 30, hasPractical: false,
+    hasMonthlyAssessment: true, monthlyAssessmentMaxMarks: 30 });
+  assert.equal(defaults.practicalMaxMarks, 0);
+  const combined = assessment.configuration(defaults);
+  assert.equal(combined.totalMaxMarks, 100);
+  const marks = { theoryMark: 60, monthlyAssessmentMark: 20 };
+  assert.equal(assessment.calculateMark(marks, combined).values.totalMark, 80);
+  assert.ok(assessment.calculateMark({ ...marks, practicalMark: 0 }, combined).errors.length);
+  assert.equal(assessment.subjectDefaults({ ...core, subjectType: 'General', hasPractical: true }).hasPractical, false);
 });
 
 test('enabled components require scores, zero is valid, invalid numbers and statuses reject', () => {
@@ -175,6 +190,17 @@ test('exam defaults snapshot and partial Draft edits survive later subject defau
   const updated = response();
   await controller.updateExamSubject({ params: { id: 9 }, body: { hasMonthlyAssessment: false } }, updated);
   assert.equal(updated.code, 200); assert.equal(snapshot.theoryMaxMarks, 60); assert.equal(snapshot.passMark, 60); assert.equal(snapshot.totalMaxMarks, 90);
+  models['../../studentMarks/models/StudentMark'] = { findOne: async () => null };
+  const combined = response();
+  await controller.updateExamSubject({ params: { id: 9 }, body: { hasPractical: false, theoryMaxMarks: 90 } }, combined);
+  assert.equal(combined.code, 200);
+  assert.equal(snapshot.hasPractical, false);
+  assert.equal(snapshot.practicalMaxMarks, 0);
+  assert.equal(snapshot.totalMaxMarks, 90);
+  models['../../studentMarks/models/StudentMark'].findOne = async () => ({ id: 1 });
+  const blocked = response();
+  await controller.updateExamSubject({ params: { id: 9 }, body: { hasPractical: true, practicalMaxMarks: 30 } }, blocked);
+  assert.equal(blocked.code, 409);
   models['../../exams/models/Exam'].findById = async () => exam;
   const forbidden = response();
   await controller.updateExamSubject({ params: { id: 9 }, body: { passMark: 0 } }, forbidden);
@@ -238,6 +264,10 @@ test('Draft must be prepared before opening; generic status updates cannot publi
   let current = { ...exam, status: 'Draft' }, configurations = [];
   const query = value => { const q = { then: resolve => Promise.resolve(value).then(resolve), populate: () => q }; return q; };
   const controller = load('modules/exams/controllers/examController.js', {
+    '../../../config/mysql': {
+      sequelize: { transaction: async fn => fn({}) },
+      initializeModels: () => ({ Exam: { findByPk: async () => ({ ...current, update: async patch => Object.assign(current,patch) }) } }),
+    },
     '../models/Exam': { findById: () => query(current), findByIdAndUpdate: (id, value) => { current = { ...current, ...value }; return query(current); } },
     '../../examSubjects/models/ExamSubject': { find: async () => configurations },
   });
@@ -265,4 +295,48 @@ test('decimal component sums match DECIMAL storage and do not falsely block read
   const state = database({ config: decimalConfig, marks: [{ studentId: 5, subjectId: 3, ...calculation.values }], summaries: [{ studentId: 5, overallStatus: 'Pass', subjectsMissing: 0, calculatedAt: new Date() }] });
   const publication = load('modules/results/services/resultPublicationService.js', { '../../../config/mysql': state.db });
   assert.equal((await publication.validatePublication(1)).errors.length, 0);
+});
+
+test("class publication isolates validation, access, mark locks and dependency checks", async () => {
+  const state = database();
+  const current = {...exam, publishedClassIds:[], resultsPublished:false};
+  const {models} = state;
+  current.update = async patch => Object.assign(current,patch);
+  models.Exam.findByPk = async () => current;
+  models.Exam.update = async patch => current.update(patch);
+  let blocked = true;
+  const second = {...config, classId:3};
+  models.ExamSubject.findAll = async ({where}) => [config,second].filter(c=>!where.classId||where.classId===c.classId);
+  const checked = assessment.calculateMark({...values,markStatus:"Present"}, config);
+  models.StudentMark.findAll = async ({where}) => blocked && where.classId===3 ? [] :
+    [{studentId:5,subjectId:3,...checked.values}];
+  models.ResultSummary.findAll = async () => [{studentId:5,overallStatus:"Pass",calculatedAt:new Date()}];
+  let dependency = null;
+  models.AnnualResult = {findOne:async ({where})=>dependency && (!where.classId || where.classId===dependency.classId) ? dependency:null};
+  const {publishExam,unpublishExam}=load('modules/results/services/resultPublicationService.js',{'../../../config/mysql':state.db});
+  const {isPublished,lockWritable}=require('../src/modules/results/services/classPublication');
+  await assert.rejects(publishExam(1,99), /configured/);
+  await assert.rejects(publishExam(1), /problems/);
+  await publishExam(1,2);
+  assert.equal(current.status,"Open");
+  assert.equal(isPublished(current,2),true);
+  assert.equal(isPublished(current,3),false);
+  await assert.rejects(lockWritable(models,1,2,{}), /locked/);
+  await lockWritable(models,1,3,{});
+  await assert.rejects(publishExam(1,3), /problems/);
+  blocked=false;
+  await publishExam(1);
+  assert.equal(current.status,"Published");
+  dependency={id:5,classId:3};
+  await assert.rejects(unpublishExam(1,3), /annual/);
+  await unpublishExam(1,2);
+  assert.equal(current.status,"Open");
+  assert.equal(isPublished(current,3),true);
+  assert.equal(isPublished(current,2),false);
+  await assert.rejects(unpublishExam(1), /annual/);
+  dependency=null;
+  await publishExam(1,2);
+  assert.equal(current.status,"Published");
+  await unpublishExam(1);
+  assert.equal(current.publishedClassIds.length,0);
 });

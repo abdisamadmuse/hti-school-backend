@@ -4,7 +4,18 @@ const { sequelize } = require("../../config/mysql");
 const service = require("./attendanceService");
 const { id, dateOnly, day, SESSIONS, fail } = require("./attendanceDomain");
 const router = express.Router();
-const action = fn => async (req, res) => { try { await fn(req, res); } catch (error) { res.status(error.name === "SequelizeUniqueConstraintError" ? 409 : error.status || 500).json({ message: error.name === "SequelizeUniqueConstraintError" ? "Attendance context already exists. Reload before correcting." : error.message }); } };
+const action = fn => async (req, res) => {
+  try { await fn(req, res); }
+  catch (error) {
+    const duplicate = error.name === "SequelizeUniqueConstraintError";
+    const status = duplicate ? 409 : error.status || 500;
+    res.status(status).json({
+      message: duplicate ? "Attendance context already exists. Reload before correcting." : error.message,
+      ...(status === 409 ? { code: "ATTENDANCE_CONFLICT", reviewRequired: true } : {}),
+      ...(error.conflict ? { conflict: error.conflict } : {}),
+    });
+  }
+};
 router.use((req, res, next) => {
   if (!["SuperAdmin", "Director", "DeputyDirector", "StudentAffairs", "HeadDepartment", "AttendanceTaker", "Teacher"].includes(req.user.role)) return res.status(403).json({ message: "Attendance access required" });
   next();
@@ -38,30 +49,11 @@ router.get("/daily/absence-report", action(async (req, res) => {
   }
   if (req.query.format === "pdf") {
     const PDFDocument = require("pdfkit");
-    const document = new PDFDocument({ size: "A4", margin: 40 });
+    const document = new PDFDocument({ size: "A4", layout: "landscape", margin: 24 });
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader("Content-Disposition", `attachment; filename=department-absences-${result.selectedDate}.pdf`);
     document.pipe(res);
-    const heading = name => {
-      document.fontSize(17).text("STUDENT ABSENCE REPORT");
-      document.fontSize(12).text(name);
-      document.fontSize(10).text(`Selected date: ${result.selectedDate} | History: ${result.historyStart} to ${result.historyEnd}`);
-      document.moveDown().fontSize(9).text(result.formula).moveDown();
-    };
-    if (!result.departments.length) { heading("All selected departments"); document.text("No recorded absences on the selected date."); }
-    for (const [index, department] of result.departments.entries()) {
-      if (index) document.addPage();
-      heading(department.departmentName);
-      document.text(`Absent students: ${department.students.length}`).moveDown();
-      for (const student of department.students) {
-        if (document.y > 650) { document.addPage(); heading(`${department.departmentName} (continued)`); }
-        document.fontSize(11).text(`${student.fullName} | ${student.admissionNo} | ${student.className}`);
-        document.fontSize(9).text(`Before break: ${student.beforeBreak} | After break: ${student.afterBreak}`);
-        document.text(`Selected date: ${student.selectedDateAbsentDays} day(s) | Monthly total: ${student.monthlyAbsentDays} day(s) across ${student.absentDatesCount} date(s)`);
-        document.text(`History: ${student.history.map(h => `${h.date}: ${h.sessions.map(s => s === "BeforeBreak" ? "Before break" : "After break").join(" + ")} (${h.absentDays})`).join("; ")}`).moveDown();
-      }
-      document.moveDown().text("Prepared by: ____________________    Signature: ____________________");
-    }
+    require("./absenceReportPdf")(document, result);
     document.end(); return;
   }
   res.json(result);
@@ -134,7 +126,7 @@ for (const kind of ["daily", "lesson"]) {
       const sheet = workbook.addWorksheet(kind === "daily" ? "Daily attendance" : "Subject lessons");
       sheet.addRow([result.formula]);
       sheet.addRow(["Academic year", req.query.academicYearId, "Month", req.query.month, "Filters", JSON.stringify(Object.fromEntries(Object.entries(req.query).filter(([k]) => k !== "format")))]);
-      const keys = ["studentId", "fullName", "admissionNo", "classId", "className", "classSectionId", "sectionName", "termId", "termName", "subjectId", "subjectName", "recorded", "Present", "Absent", "Late", "Permission", "Free", "eligible", "notTaken", "percentage", ...(kind === "daily" ? ["uniqueAbsentDates"] : []), "coverage"];
+      const keys = ["studentId", "fullName", "admissionNo", "classId", "className", "classSectionId", "sectionName", "termId", "termName", "subjectId", "subjectName", "recorded", "Present", "Absent", "Late", "Permission", "Free", "InternshipVisit", "eligible", "notTaken", "percentage", ...(kind === "daily" ? ["uniqueAbsentDates"] : []), "coverage"];
       sheet.addRow(keys);
       for (const row of result.data) sheet.addRow(keys.map(k => Array.isArray(row[k]) ? row[k].join(", ") : row[k] ?? "Unavailable"));
       for (const [name, rows] of [["Recorded details", result.details], ["Review differences", result.review], ["Monthly follow-up", result.followUp]]) {

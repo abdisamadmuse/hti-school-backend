@@ -1,3 +1,4 @@
+const {assertWritable,lockWritable} = require("../../results/services/classPublication");
 const { calculateMark } = require("./assessment");
 const ExcelJS = require("exceljs");
 const { Op } = require("sequelize");
@@ -131,6 +132,7 @@ const loadContext = async (metadata) => {
     error.status = 409;
     throw error;
   }
+  assertWritable(exam,classId);
   if (!examSubject) {
     const error = new Error(
       "The exam subject configuration from this template was not found or is inactive"
@@ -337,6 +339,7 @@ const importExcel = async (inspection, fileName, userId) => {
   const { models, exam, examSubject } = inspection.context;
   const changedRows = inspection.rows.filter((row) => row.action !== "Unchanged");
   await sequelize.transaction(async (transaction) => {
+    await lockWritable(models,exam.id,examSubject.classId,transaction);
     for (const row of changedRows) {
       const values = {
         examId: exam.id,

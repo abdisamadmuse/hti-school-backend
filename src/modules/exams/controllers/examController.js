@@ -83,7 +83,7 @@ exports.createExam = async (req, res) => {
     const exam = await Exam.create({
       ...req.body,
       status: "Draft",
-      resultsPublished: false,
+      resultsPublished: false, publishedClassIds: [],
       createdBy: req.user._id,
     });
     const populated = await populateExam(Exam.findById(exam._id));
@@ -132,7 +132,7 @@ exports.updateExam = async (req, res) => {
       });
     }
 
-    const protectedFields = ["status", "resultsPublished", "createdBy"];
+    const protectedFields = ["status", "resultsPublished", "publishedClassIds", "createdBy"];
     const updateData = Object.fromEntries(
       Object.entries(req.body).filter(([key]) => !protectedFields.includes(key))
     );
@@ -180,6 +180,7 @@ exports.updateExamStatus = async (req, res) => {
       });
     }
 
+    if (currentExam.publishedClassIds?.length) return res.status(409).json({message:"Unpublish all classes before changing exam status"});
     if (currentExam.status === "Published") return res.status(409).json({ message: "Use the dedicated unpublish endpoint before changing a published exam" });
     if (status === "Open" && currentExam.status === "Draft") {
       const configs = await require("../../examSubjects/models/ExamSubject").find({ examId: req.params.id, isActive: true });
@@ -187,12 +188,14 @@ exports.updateExamStatus = async (req, res) => {
       const { configuration } = require("../../examMarks/services/assessment");
       for (const config of configs) configuration(config);
     }
-    const exam = await populateExam(
-      Exam.findByIdAndUpdate(req.params.id, {
-        status,
-        resultsPublished: status === "Published",
-      })
-    );
+    const {sequelize, initializeModels} = require("../../../config/mysql");
+    await sequelize.transaction(async transaction => {
+      const locked = await initializeModels().Exam.findByPk(req.params.id, {transaction,lock:true});
+      if (!locked || locked.status !== currentExam.status || locked.publishedClassIds?.length)
+        throw Object.assign(new Error("Exam status changed. Refresh the page."),{status:409});
+      await locked.update({status,resultsPublished:false},{transaction});
+    });
+    const exam = await populateExam(Exam.findById(req.params.id));
     res.status(200).json({
       message: `Exam status changed to ${status}`,
       data: exam,

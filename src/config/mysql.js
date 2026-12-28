@@ -64,6 +64,7 @@ const N = (allowNull = true, defaultValue) => ({
 function initializeModels() {
   if (models.User) return models;
   const definitions = {
+    InternshipRule: { classId: I(false), academicYearId: I(false), classSectionId: I(), weekdays: { type: DataTypes.JSON, allowNull: false }, sessions: { type: DataTypes.JSON, allowNull: false }, remarks: { type: DataTypes.TEXT, allowNull: false }, createdBy: I(false), effectiveFrom: { type: DataTypes.DATEONLY, allowNull: false }, processedThrough: { type: DataTypes.DATEONLY, allowNull: true }, isActive: B() },
     AcademicYear: { name: S(false, { unique: true }), startDate: D(false), endDate: D(false), isActive: B(false), status: E(["ACTIVE", "INACTIVE"], "ACTIVE") },
     Program: { name: E(["Secondary", "Vocational"]), duration: I(false), durationType: E(["Years", "Months"]), description: { type: DataTypes.TEXT }, isActive: B() },
     Department: { name: S(false, { unique: true }), code: S(false, { unique: true }), description: { type: DataTypes.TEXT }, defaultPassMark: N(false, 50), isActive: B() },
@@ -74,8 +75,8 @@ function initializeModels() {
     Teacher: { fullName: S(false), gender: E(["Male", "Female"]), phone: S(false, { unique: true }), email: S(true, { unique: true }), address: S(), qualification: S(), teacherType: E(["General", "Core"]), departmentId: I(), academicYearId: I(false), hireDate: D(), photoUrl: S(), isActive: B() },
     Student: { admissionNo: S(false, { unique: true }), fullName: S(false), gender: E(["Male", "Female"]), dateOfBirth: D(), phone: S(), address: S(), parentName: S(false), parentPhone: S(false), parentRelationship: E(["Father", "Mother", "Guardian", "Other"], "Guardian"), academicYearId: I(false), programId: I(false), departmentId: I(false), classId: I(false), classSectionId: I(), photoUrl: S(), notaryDocumentUrl: S(), certificateDocumentUrl: S(), status: E(["Active", "Graduated", "Dropped", "Transferred", "Suspended"], "Active"), isActive: B() },
     User: { fullName: S(false), email: S(true, { unique: true }), phone: S(false, { unique: true }), password: S(false), role: E(["SuperAdmin", "Director", "DeputyDirector", "StudentAffairs", "HeadDepartment", "AttendanceTaker", "Teacher", "ExamManager"]), departmentId: I(), departmentIds: { type: DataTypes.JSON, defaultValue: [] }, teacherId: { type: DataTypes.INTEGER, allowNull: true, unique: true }, attendanceShift: E(["Morning", "Afternoon", "All"], "All"), isActive: B() },
-    Attendance: { revision: I(false, { defaultValue: 0 }), teacherAssignmentId: I(), lessonId: S(false, { defaultValue: "legacy" }), contextKey: S(true, { unique: true }), studentId: I(false), academicYearId: I(false), termId: I(), classId: I(false), departmentId: I(false), subjectId: { type: DataTypes.INTEGER, allowNull: true }, attendanceDate: D(false), attendanceSession: E(["BeforeBreak", "AfterBreak"], "BeforeBreak"), status: E(["Present", "Absent", "Late", "Permission", "Free"]), remarks: { type: DataTypes.TEXT, defaultValue: "" }, takenBy: I() },
-    DailyAttendance: { revision: I(false, { defaultValue: 0 }), contextKey: S(false, { unique: true }), studentId: I(false), academicYearId: I(false), termId: I(false), classId: I(false), departmentId: I(false), attendanceDate: D(false), attendanceSession: E(["BeforeBreak", "AfterBreak"]), status: E(["Present", "Absent", "Late", "Permission", "Free"]), remarks: { type: DataTypes.TEXT }, takenBy: I(false) },
+    Attendance: { revision: I(false, { defaultValue: 0 }), teacherAssignmentId: I(), lessonId: S(false, { defaultValue: "legacy" }), contextKey: S(true, { unique: true }), studentId: I(false), academicYearId: I(false), termId: I(), classId: I(false), departmentId: I(false), subjectId: { type: DataTypes.INTEGER, allowNull: true }, attendanceDate: D(false), attendanceSession: E(["BeforeBreak", "AfterBreak"], "BeforeBreak"), status: E(["Present", "Absent", "Late", "Permission", "Free", "InternshipVisit"]), remarks: { type: DataTypes.TEXT, defaultValue: "" }, takenBy: I() },
+    DailyAttendance: { revision: I(false, { defaultValue: 0 }), contextKey: S(false, { unique: true }), studentId: I(false), academicYearId: I(false), termId: I(false), classId: I(false), departmentId: I(false), attendanceDate: D(false), attendanceSession: E(["BeforeBreak", "AfterBreak"]), status: E(["Present", "Absent", "Late", "Permission", "Free", "InternshipVisit"]), remarks: { type: DataTypes.TEXT }, takenBy: I(false) },
     AttendanceClassAssignment: { userId: I(false), classId: I(false), academicYearId: I(false), termId: I(false), isActive: B() },
     AttendanceAudit: { kind: S(false), recordId: I(false), actorId: I(false), reason: { type: DataTypes.TEXT }, before: { type: DataTypes.JSON }, after: { type: DataTypes.JSON } },
     AttendanceSchedule: { kind: E(["daily", "lesson"]), academicYearId: I(false), termId: I(false), classId: I(false), date: { type: DataTypes.DATEONLY, allowNull: false }, session: E(["BeforeBreak", "AfterBreak"]), lessonId: S(false, { defaultValue: "daily" }), teacherAssignmentId: I(), endsAt: D(false), isSchoolDay: B(), source: S(false), contextKey: S(false, { unique: true }) },
@@ -90,6 +91,13 @@ function initializeModels() {
       endDate: D(),
       status: E(["Draft", "Open", "Published", "Closed"], "Draft"),
       resultsPublished: B(false),
+      publishedClassIds: {
+        type: DataTypes.JSON, allowNull: true,
+        get() {
+          const ids = this.getDataValue("publishedClassIds");
+          return typeof ids === "string" ? JSON.parse(ids) : ids || [];
+        }
+      },
       createdBy: I(false),
     },
     ExamSubject: {
@@ -155,6 +163,7 @@ function initializeModels() {
       isPass: B(false),
       isActive: B(),
     },
+    ResultAccess: { studentId: I(false,{unique:true}), codeHash: S(false), expiresAt: D(false), issuedBy: I(false) },
     ResultSummary: {
       examId: I(false),
       studentId: I(false),
@@ -173,6 +182,16 @@ function initializeModels() {
       classPosition: I(),
       overallStatus: E(["Pass", "Fail", "Incomplete"], "Incomplete"),
       calculatedAt: D(false),
+    },
+    AnnualResult: {
+      academicYearId: I(false), classId: I(false),
+      term1ExamId: I(false), term2ExamId: I(false), supplementaryExamId: I(),
+      activeKey: S(true, { unique: true }),
+      snapshot: { type: DataTypes.JSON, allowNull: false },
+      publishedBy: I(false), withdrawnBy: I(), withdrawnAt: D(),
+    },
+    AnnualPromotion: {
+      promotionId: I(false, { unique: true }), annualResultId: I(false),
     },
     PromotionRule: {
       sourceAcademicYearId: I(false),
@@ -271,6 +290,7 @@ function initializeModels() {
   };
   for (const [name, attributes] of Object.entries(definitions)) {
     const indexes = [];
+    if (name === "InternshipRule") indexes.push({ name: "idx_internship_rule_scope", fields: ["academicYearId", "classId", "isActive"] });
     if (name === "AttendanceClassAssignment") indexes.push({ name: "uq_attendance_class_user", unique: true, fields: ["userId", "classId", "academicYearId", "termId"] });
     if (name === "Student") indexes.push(
       { name: "idx_student_scope_active", fields: ["departmentId", "classId", "academicYearId", "isActive"] },

@@ -2,9 +2,10 @@ const { calculateMark } = require("../../examMarks/services/assessment");
 const { Op } = require("sequelize");
 const { sequelize, initializeModels } = require("../../../config/mysql");
 
-const validatePublication = async (examId) => {
+const {publishedIds, conflict} = require("./classPublication");
+const validatePublication = async (examId, target, transaction) => {
   const models = initializeModels();
-  const exam = await models.Exam.findByPk(examId);
+  const exam = await models.Exam.findByPk(examId, { transaction, lock: !!transaction });
   if (!exam) {
     const error = new Error("Exam not found");
     error.status = 404;
@@ -16,7 +17,7 @@ const validatePublication = async (examId) => {
     throw error;
   }
   const configurations = await models.ExamSubject.findAll({
-    where: { examId, isActive: true },
+    transaction, where: { examId, isActive: true },
   });
   if (!configurations.length) {
     const error = new Error("Exam has no active subject configurations");
@@ -24,10 +25,14 @@ const validatePublication = async (examId) => {
     throw error;
   }
   const classIds = [...new Set(configurations.map((item) => item.classId))];
+  const locked = publishedIds(exam);
+  if (target != null && (!classIds.includes(target) || locked.includes(target)))
+    throw conflict("Select a configured, unpublished class");
   const errors = [];
   for (const classId of classIds) {
+    if (locked.includes(classId) || (target != null && target !== classId)) continue;
     const [students, summaries, latestMark, classConfigurations] = await Promise.all([
-      models.Student.findAll({
+      models.Student.findAll({ transaction,
         where: {
           classId,
           academicYearId: exam.academicYearId,
@@ -36,12 +41,12 @@ const validatePublication = async (examId) => {
         },
         attributes: ["id", "admissionNo", "fullName"],
       }),
-      models.ResultSummary.findAll({ where: { examId, classId } }),
-      models.StudentMark.findOne({
+      models.ResultSummary.findAll({ transaction, where: { examId, classId } }),
+      models.StudentMark.findOne({ transaction,
         where: { examId, classId },
         order: [["updatedAt", "DESC"]],
       }),
-      models.ExamSubject.findAll({ where: { examId, classId, isActive: true } }),
+      models.ExamSubject.findAll({ transaction, where: { examId, classId, isActive: true } }),
     ]);
     if (!students.length) errors.push({ classId, message: "Class has no active students" });
     const summaryMap = new Map(summaries.map((item) => [item.studentId, item]));
@@ -55,7 +60,7 @@ const validatePublication = async (examId) => {
       .map((value) => new Date(value))
       .sort((left, right) => right - left)[0];
 
-    const marks = await models.StudentMark.findAll({ where: { examId, classId } });
+    const marks = await models.StudentMark.findAll({ transaction, where: { examId, classId } });
     const markMap = new Map(marks.map((mark) => [mark.studentId + ":" + mark.subjectId, mark]));
     students.forEach((student) => {
       for (const config of classConfigurations) {
@@ -83,38 +88,39 @@ const validatePublication = async (examId) => {
   return { models, exam, classIds, errors };
 };
 
-const publishExam = async (examId) => {
-  const validation = await validatePublication(examId);
-  if (validation.errors.length) {
-    const error = new Error("Exam cannot be published until all result problems are resolved");
-    error.status = 422;
-    error.details = validation.errors;
-    throw error;
-  }
-  await sequelize.transaction(async (transaction) => {
-    await validation.models.Exam.update(
-      { status: "Published", resultsPublished: true },
-      { where: { id: examId }, transaction }
-    );
+async function publishExam(examId, target) {
+  return sequelize.transaction(async transaction => {
+    const { exam, classIds, errors, models } = await validatePublication(examId, target, transaction);
+    if (errors.length) {
+      throw Object.assign(new Error("Resolve the result problems before publishing"), {status:422,details:errors});
+    }
+    const ids = target == null ? classIds : [...publishedIds(exam), target];
+    const full = classIds.every(key => ids.includes(key));
+    await models.Exam.update({publishedClassIds:ids, status:full?"Published":"Open",resultsPublished:full},
+      {where:{id:examId},transaction});
+    return {examId:Number(examId),classes:target==null?classIds.length:1,publishedClassIds:ids};
   });
-  return { examId: Number(examId), classes: validation.classIds.length };
-};
+}
 
-const unpublishExam = async (examId) => {
+async function unpublishExam(examId, target) {
   const models = initializeModels();
-  const exam = await models.Exam.findByPk(examId);
-  if (!exam) {
-    const error = new Error("Exam not found");
-    error.status = 404;
-    throw error;
-  }
-  if (exam.status !== "Published") {
-    const error = new Error("Only a Published exam can be unpublished");
-    error.status = 409;
-    throw error;
-  }
-  await exam.update({ status: "Open", resultsPublished: false });
-  return exam;
-};
-
-module.exports = { validatePublication, publishExam, unpublishExam };
+  return sequelize.transaction(async transaction => {
+    const exam = await models.Exam.findByPk(examId, {transaction,lock:true});
+    if (!exam) throw Object.assign(new Error("Exam not found"), {status:404});
+    let ids = publishedIds(exam);
+    if (exam.status === "Published" && !ids.length) {
+      const configs = await models.ExamSubject.findAll({where:{examId,isActive:true},transaction});
+      ids = [...new Set(configs.map(c=>c.classId))];
+    }
+    if ((!ids.length && exam.status !== "Published") || (target != null && !ids.includes(target)))
+      throw conflict("These results are not published");
+    const dependency = await models.AnnualResult.findOne({where:{
+      withdrawnAt:null, ...(target==null?{}:{classId:target}),
+      [Op.or]:[{term1ExamId:examId},{term2ExamId:examId},{supplementaryExamId:examId}]
+    }, transaction});
+    if (dependency) throw conflict("Withdraw annual result " + dependency.id + " before reopening this exam");
+    return exam.update({status:"Open",resultsPublished:false,
+      publishedClassIds:target==null?[]:ids.filter(key=>key!==target)}, {transaction});
+  });
+}
+module.exports = {validatePublication,publishExam,unpublishExam};
